@@ -1,65 +1,162 @@
-name: Build fr33d0m.ipa
+name: "fr33d0m: build .ipa"
+
+# Fase 1 del fork: reproducir el pipeline oficial de Dopamine 3 para producir
+# un .ipa funcional ANTES de aplicar cualquier customización. Basado 1:1 en
+# upstream/.github/workflows/main.yml (versión Dopamine 3.0.12), adaptado para
+# aplicar patches de fr33d0m sobre el submódulo antes del build.
 
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - ".gitignore"
+      - "README.md"
+      - "docs/**"
+  pull_request:
+    branches: [main]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 120
     steps:
-      - name: Checkout fr33d0m + submodules
+      - name: Xcode Setup
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Checkout fr33d0m + submodules (recursive)
         uses: actions/checkout@v4
         with:
-          submodules: 'recursive'
+          submodules: recursive
           fetch-depth: 1
 
-      - name: Install build dependencies
-        run: |
-          brew install ldid make xcodegen procursus/apt/dpkg-tools || true
-          # Dopamine requires specific tools
-          brew install coreutils
+      - name: Install Procursus
+        uses: dhinakg/procursus-action@main
+        with:
+          packages: ldid findutils sed coreutils make
 
-      - name: Install Theos (for tweak compilation)
+      - name: Install better GNU Make
         run: |
-          git clone --recursive https://github.com/theos/theos.git $HOME/theos
-          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
-          echo "$HOME/theos/bin" >> $GITHUB_PATH
+          brew install make
+          echo "PATH=$(brew --prefix make)/libexec/gnubin:$PATH" >> $GITHUB_ENV
 
-      - name: Download iOS SDKs
+      - name: Install THEOS + iPhoneOS16.5.sdk
         run: |
-          cd $HOME/theos/sdks
-          wget -q https://github.com/theos/sdks/archive/master.zip -O sdks.zip
-          unzip -q sdks.zip
-          mv sdks-master/*.sdk .
-          rm -rf sdks-master sdks.zip
+          set -x
+          export BASEDIR="$(pwd)"
+          export THEOS="${BASEDIR}/theos"
+          mkdir -p $THEOS
+          curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos >> install-theos.sh
+          gsed -E "/^\s*get_theos\s*$/,+1 s/^(\s*)(get_sdks)\s*$/\1mkdir -p \${THEOS}\/sdks\n\1touch \${THEOS}\/sdks\/sdk\n\1\2/g" -i install-theos.sh
+          bash install-theos.sh
+          curl -L https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz --output $THEOS/sdks/iPhoneOS16.5.sdk.tar.xz
+          gunzip $THEOS/sdks/iPhoneOS16.5.sdk.tar.xz
+          tar -xf $THEOS/sdks/iPhoneOS16.5.sdk.tar -C $THEOS/sdks
+          rm $THEOS/sdks/iPhoneOS16.5.sdk.tar
 
-      - name: Apply fr33d0m patches to upstream
+      - name: Build and Install trustcache
         run: |
+          set -x
+          git clone https://github.com/CRKatri/trustcache
+          cd trustcache
+          export CFLAGS="$CFLAGS -I$(brew --prefix openssl)/include -arch arm64"
+          export LDFLAGS="$LDFLAGS -L$(brew --prefix openssl)/lib -arch arm64"
+          gmake -j$(sysctl -n hw.logicalcpu) OPENSSL=1
+          sudo cp trustcache /opt/procursus/bin/
+
+      - name: Set env vars (timestamp + shorthash)
+        run: |
+          set -x
+          T2=$(TZ=UTC-2 date +'%Y%m%d_%H%M%S')
+          TS=$(date -j -f "%Y%m%d_%H%M%S" "${T2}" +%s)
+          SHASH=$(git rev-parse --short HEAD)
+          echo "ctime=${T2}" >> $GITHUB_ENV
+          echo "ctimestamp=${TS}" >> $GITHUB_ENV
+          echo "shorthash=${SHASH}" >> $GITHUB_ENV
+
+      - name: Install libarchive
+        run: brew install libarchive
+
+      - name: Apply fr33d0m patches to upstream (Fase 2+)
+        # En Fase 1 no hay patches: el directorio patches/ está vacío. En cuanto
+        # metamos rebrand/auto-trust/idownload/bootstrap-inject, aquí se aplican
+        # en orden alfabético con `git apply`.
+        run: |
+          set -x
           cd upstream
-          # Aplicar nuestros patches de rebrand + customizaciones
-          if [ -d ../patches ]; then
+          if ls ../patches/*.patch > /dev/null 2>&1; then
             for p in ../patches/*.patch; do
-              [ -f "$p" ] && git apply --ignore-whitespace "$p" || echo "skip $p"
+              echo "[fr33d0m] Aplicando $p"
+              git apply --ignore-whitespace "$p"
             done
+          else
+            echo "[fr33d0m] No hay patches en patches/ (esperado en Fase 1)"
           fi
 
-      - name: Build Dopamine upstream (unmodified for now, Fase 1)
+      - name: Download Bootstraps (oficiales de opa334)
         run: |
-          cd upstream
-          # TODO Fase 1: hacer el build pasar sin cambios
-          # El build real de Dopamine usa su propio Makefile y xcodebuild
-          # Documentado en upstream/README.md una vez clonado
-          echo "Build setup placeholder - requires full Dopamine toolchain"
-          # make package || echo "Build no implementado aún en CI"
+          set -x
+          cd upstream/Application/Dopamine/Resources
+          ./download_bootstraps.sh
 
-      - name: Upload artifact (placeholder)
-        if: always()
+      # TODO Fase 4: inyectar SISEOS + OpenSSH + Choicy al bootstrap.
+      # Pendiente de resolver: la firma del tarball que Dopamine verifica
+      # al jailbreakear. Opciones:
+      #   - Patchear el verificador (modificar libjailbreak para skip del check)
+      #   - Re-firmar con llave propia (requiere cambios en el flow)
+      # No se ejecuta en Fase 1.
+      - name: "[C] Inject custom tweaks into bootstrap (DESHABILITADO Fase 1)"
+        if: false   # activar cuando patches/30_* exista + firma resuelta
+        run: |
+          set -x
+          bash patches/30_bootstrap_inject_tweaks.sh
+
+      - name: Build fr33d0m (gmake NIGHTLY=1)
+        run: |
+          set -x
+          export BASEDIR="$(pwd)"
+          export THEOS="${BASEDIR}/theos"
+          cd upstream
+          gmake -j$(sysctl -n hw.logicalcpu) NIGHTLY=1
+
+      - name: Rename Dopamine.ipa → fr33d0m.ipa
+        run: |
+          set -x
+          cd upstream/Application
+          if [ -f Dopamine.ipa ]; then
+            cp Dopamine.ipa "../../fr33d0m-${{ env.shorthash }}.ipa"
+            echo "artifact_name=fr33d0m-${{ env.shorthash }}.ipa" >> $GITHUB_ENV
+          elif [ -f Dopamine.tipa ]; then
+            cp Dopamine.tipa "../../fr33d0m-${{ env.shorthash }}.tipa"
+            echo "artifact_name=fr33d0m-${{ env.shorthash }}.tipa" >> $GITHUB_ENV
+          else
+            echo "::error ::No se encontró Dopamine.ipa ni Dopamine.tipa tras build"
+            ls -la
+            exit 1
+          fi
+
+      - name: Upload artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: fr33d0m-build-log
-          path: upstream/
+          name: fr33d0m-${{ env.shorthash }}
+          path: fr33d0m-*.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ env.shorthash }}
+          path: |
+            upstream/**/*.log
+            upstream/**/build/**/*.txt
           retention-days: 7
           if-no-files-found: ignore
