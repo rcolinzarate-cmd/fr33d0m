@@ -21,11 +21,13 @@
 set -euo pipefail
 
 # ────────────────────────────────────────────────────────────────────────────
-# CONFIG — URLs de los .deb a inyectar (Fase 4 MVP = SISEOS + OpenSSH).
+# CONFIG — fuentes de los .deb a inyectar (Fase 4 MVP = SISEOS + OpenSSH).
 # ────────────────────────────────────────────────────────────────────────────
-# SISEOS: release creado por el workflow de SISE-TWEAK (branch main → tag
-#   v{Version del control}). URL estable via /releases/latest/download/ pero
-#   el filename incluye versión; si bump de version, actualizar aquí también.
+# SISEOS: preferimos un .deb LOCAL producido por el step [C-pre] del propio
+# workflow (clonó y compiló SISE-TWEAK inline). Si no existe el local, cae
+# en el fallback de releases — que puede no existir si SISE-TWEAK CI no ha
+# producido uno nunca. Preferir local hace fr33d0m autocontenido.
+SISEOS_DEB_PATH="${SISEOS_DEB_PATH:-}"
 SISEOS_DEB_URL="${SISEOS_DEB_URL:-https://github.com/rcolinzarate-cmd/SISE-TWEAK/releases/latest/download/com.rcoli.siseos_0.3.0_iphoneos-arm64.deb}"
 
 # OpenSSH rootless de Procursus (pool iphoneos-arm64-rootless/2000/). Son 4
@@ -115,8 +117,13 @@ append_rootfs_to_tar() {
 DEBS_DIR="$WORK_DIR/debs"
 mkdir -p "$DEBS_DIR"
 
-echo "[fr33d0m-inject] Descargando SISEOS.deb..."
-curl -fsSL "$SISEOS_DEB_URL" -o "$DEBS_DIR/siseos.deb"
+if [ -n "$SISEOS_DEB_PATH" ] && [ -f "$SISEOS_DEB_PATH" ]; then
+    echo "[fr33d0m-inject] Usando SISEOS.deb LOCAL: $SISEOS_DEB_PATH"
+    cp "$SISEOS_DEB_PATH" "$DEBS_DIR/siseos.deb"
+else
+    echo "[fr33d0m-inject] Descargando SISEOS.deb de: $SISEOS_DEB_URL"
+    curl -fsSL "$SISEOS_DEB_URL" -o "$DEBS_DIR/siseos.deb"
+fi
 
 echo "[fr33d0m-inject] Descargando OpenSSH (meta + server + client + sftp-server)..."
 curl -fsSL "$OPENSSH_META_URL"   -o "$DEBS_DIR/openssh.deb"

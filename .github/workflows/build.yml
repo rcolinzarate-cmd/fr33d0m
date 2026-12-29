@@ -108,14 +108,31 @@ jobs:
           cd upstream/Application/Dopamine/Resources
           ./download_bootstraps.sh
 
-      # TODO Fase 4: inyectar SISEOS + OpenSSH + Choicy al bootstrap.
-      # Pendiente de resolver: la firma del tarball que Dopamine verifica
-      # al jailbreakear. Opciones:
-      #   - Patchear el verificador (modificar libjailbreak para skip del check)
-      #   - Re-firmar con llave propia (requiere cambios en el flow)
-      # No se ejecuta en Fase 1.
+      # Fase 4 (Track C MVP): compilar SISEOS inline con el Theos que ya
+      # instalamos arriba para Dopamine, en vez de depender de otro workflow.
+      # El .deb queda en $GITHUB_WORKSPACE/siseos.deb — el script de inject
+      # lo consume via env SISEOS_DEB_PATH.
+      #
+      # Hallazgo (DOBootstrapper.m:227): Dopamine NO verifica hash ni firma
+      # del bootstrap al extraerlo — sólo decompressZstd + extractTar. El
+      # inject es entonces seguro mientras mantengamos tar.zst válido.
+      - name: "[C-pre] Clone + compile SISEOS .deb (DESHABILITADO Fase 1)"
+        if: false   # activar junto con el step de inject
+        run: |
+          set -x
+          export BASEDIR="$(pwd)"
+          export THEOS="${BASEDIR}/theos"
+          export PATH="${THEOS}/bin:${PATH}"
+          git clone --depth 1 https://github.com/rcolinzarate-cmd/SISE-TWEAK.git siseos-src
+          cd siseos-src
+          gmake clean
+          gmake package FINALPACKAGE=1
+          ls -la packages/
+          cp packages/com.rcoli.siseos_*.deb "$BASEDIR/siseos.deb"
+          echo "SISEOS_DEB_PATH=$BASEDIR/siseos.deb" >> $GITHUB_ENV
+
       - name: "[C] Inject custom tweaks into bootstrap (DESHABILITADO Fase 1)"
-        if: false   # activar cuando patches/30_* exista + firma resuelta
+        if: false   # activar en el mismo PR que el step C-pre
         run: |
           set -x
           bash patches/30_bootstrap_inject_tweaks.sh
