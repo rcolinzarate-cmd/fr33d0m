@@ -22,7 +22,10 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-latest
+    # macos-13 (Intel) tiene mejor disponibilidad que macos-latest (arm64) en
+    # free tier — el primer run falló con "no runner acquired after multiple
+    # retries" por falta de capacidad de arm64. Dopamine compila bien en Intel.
+    runs-on: macos-13
     timeout-minutes: 120
     steps:
       - name: Xcode Setup
