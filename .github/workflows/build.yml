@@ -1,9 +1,19 @@
 name: "fr33d0m: build .ipa"
 
-# Fase 1 del fork: reproducir el pipeline oficial de Dopamine 3 para producir
-# un .ipa funcional ANTES de aplicar cualquier customización. Basado 1:1 en
-# upstream/.github/workflows/main.yml (versión Dopamine 3.0.12), adaptado para
-# aplicar patches de fr33d0m sobre el submódulo antes del build.
+# PIVOT (post-commit 5d43db6): macOS runners del free tier (macos-latest y
+# macos-13) se saturan sin dar runner (55min+ de espera). Pivotamos a
+# ubuntu-latest, SIEMPRE disponible, con estrategia de PATCHEAR BINARIAMENTE
+# el Dopamine.ipa oficial en vez de recompilar Dopamine desde fuente.
+#
+# Qué perdemos: no podemos modificar el código Swift/Obj-C de Dopamine, así
+# que cosas como auto-whitelist de Team ID pueden requerir macOS en Fase 5+.
+# Qué ganamos: Fase 4 (inyectar tweaks al bootstrap tar.zst), Fase 2
+# (rebrand Info.plist/icono), y iDownload enable (editar plist en bootstrap)
+# son todo manipulación de archivos dentro del .ipa — perfectamente factible
+# en Linux. Build en 1-3 min, no 60-120 min.
+#
+# ITERACIÓN 1: MVP mínimo. Baja Dopamine.ipa oficial, renombra, sube como
+# artifact fr33d0m-<shorthash>.ipa. Sin modificar nada aún. Valida pipeline.
 
 on:
   push:
@@ -22,144 +32,47 @@ concurrency:
 
 jobs:
   build:
-    # macos-13 (Intel) tiene mejor disponibilidad que macos-latest (arm64) en
-    # free tier — el primer run falló con "no runner acquired after multiple
-    # retries" por falta de capacidad de arm64. Dopamine compila bien en Intel.
-    runs-on: macos-13
-    timeout-minutes: 120
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - name: Xcode Setup
-        uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: latest-stable
-
-      - name: Checkout fr33d0m + submodules (recursive)
+      - name: Checkout fr33d0m
         uses: actions/checkout@v4
         with:
-          submodules: recursive
           fetch-depth: 1
-
-      - name: Install Procursus
-        uses: dhinakg/procursus-action@main
-        with:
-          packages: ldid findutils sed coreutils make
-
-      - name: Install better GNU Make
-        run: |
-          brew install make
-          echo "PATH=$(brew --prefix make)/libexec/gnubin:$PATH" >> $GITHUB_ENV
-
-      - name: Install THEOS + iPhoneOS16.5.sdk
-        run: |
-          set -x
-          export BASEDIR="$(pwd)"
-          export THEOS="${BASEDIR}/theos"
-          mkdir -p $THEOS
-          curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos >> install-theos.sh
-          gsed -E "/^\s*get_theos\s*$/,+1 s/^(\s*)(get_sdks)\s*$/\1mkdir -p \${THEOS}\/sdks\n\1touch \${THEOS}\/sdks\/sdk\n\1\2/g" -i install-theos.sh
-          bash install-theos.sh
-          curl -L https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz --output $THEOS/sdks/iPhoneOS16.5.sdk.tar.xz
-          gunzip $THEOS/sdks/iPhoneOS16.5.sdk.tar.xz
-          tar -xf $THEOS/sdks/iPhoneOS16.5.sdk.tar -C $THEOS/sdks
-          rm $THEOS/sdks/iPhoneOS16.5.sdk.tar
-
-      - name: Build and Install trustcache
-        run: |
-          set -x
-          git clone https://github.com/CRKatri/trustcache
-          cd trustcache
-          export CFLAGS="$CFLAGS -I$(brew --prefix openssl)/include -arch arm64"
-          export LDFLAGS="$LDFLAGS -L$(brew --prefix openssl)/lib -arch arm64"
-          gmake -j$(sysctl -n hw.logicalcpu) OPENSSL=1
-          sudo cp trustcache /opt/procursus/bin/
 
       - name: Set env vars (timestamp + shorthash)
         run: |
           set -x
-          T2=$(TZ=UTC-2 date +'%Y%m%d_%H%M%S')
-          TS=$(date -j -f "%Y%m%d_%H%M%S" "${T2}" +%s)
+          TS=$(date -u +'%Y%m%d_%H%M%S')
           SHASH=$(git rev-parse --short HEAD)
-          echo "ctime=${T2}" >> $GITHUB_ENV
-          echo "ctimestamp=${TS}" >> $GITHUB_ENV
+          echo "ctime=${TS}" >> $GITHUB_ENV
           echo "shorthash=${SHASH}" >> $GITHUB_ENV
 
-      - name: Install libarchive
-        run: brew install libarchive
+      - name: Instalar tooling Linux (zstd + dpkg + jq)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zstd dpkg jq libplist-utils
 
-      - name: Apply fr33d0m patches to upstream (Fase 2+)
-        # En Fase 1 no hay patches: el directorio patches/ está vacío. En cuanto
-        # metamos rebrand/auto-trust/idownload/bootstrap-inject, aquí se aplican
-        # en orden alfabético con `git apply`.
+      - name: Bajar Dopamine.ipa oficial más reciente
         run: |
           set -x
-          cd upstream
-          if ls ../patches/*.patch > /dev/null 2>&1; then
-            for p in ../patches/*.patch; do
-              echo "[fr33d0m] Aplicando $p"
-              git apply --ignore-whitespace "$p"
-            done
-          else
-            echo "[fr33d0m] No hay patches en patches/ (esperado en Fase 1)"
-          fi
+          # GitHub release API da el asset .ipa del latest release de opa334/Dopamine
+          DOWNLOAD_URL=$(curl -fsSL https://api.github.com/repos/opa334/Dopamine/releases/latest \
+            | jq -r '.assets[] | select(.name | endswith(".ipa")) | .browser_download_url' | head -1)
+          echo "Bajando: $DOWNLOAD_URL"
+          curl -fsSL "$DOWNLOAD_URL" -o Dopamine.ipa
+          ls -la Dopamine.ipa
+          echo "sha256: $(sha256sum Dopamine.ipa)"
+          echo "dopamine_url=${DOWNLOAD_URL}" >> $GITHUB_ENV
 
-      - name: Download Bootstraps (oficiales de opa334)
+      # ITERACIÓN 1: sin patches — solo rename. Iteraciones 2+ añadirán
+      # steps aquí que descompriman, modifiquen, y re-empaqueten.
+
+      - name: Rename Dopamine.ipa → fr33d0m-<hash>.ipa
         run: |
           set -x
-          cd upstream/Application/Dopamine/Resources
-          ./download_bootstraps.sh
-
-      # Fase 4 (Track C MVP): compilar SISEOS inline con el Theos que ya
-      # instalamos arriba para Dopamine, en vez de depender de otro workflow.
-      # El .deb queda en $GITHUB_WORKSPACE/siseos.deb — el script de inject
-      # lo consume via env SISEOS_DEB_PATH.
-      #
-      # Hallazgo (DOBootstrapper.m:227): Dopamine NO verifica hash ni firma
-      # del bootstrap al extraerlo — sólo decompressZstd + extractTar. El
-      # inject es entonces seguro mientras mantengamos tar.zst válido.
-      - name: "[C-pre] Clone + compile SISEOS .deb (DESHABILITADO Fase 1)"
-        if: false   # activar junto con el step de inject
-        run: |
-          set -x
-          export BASEDIR="$(pwd)"
-          export THEOS="${BASEDIR}/theos"
-          export PATH="${THEOS}/bin:${PATH}"
-          git clone --depth 1 https://github.com/rcolinzarate-cmd/SISE-TWEAK.git siseos-src
-          cd siseos-src
-          gmake clean
-          gmake package FINALPACKAGE=1
-          ls -la packages/
-          cp packages/com.rcoli.siseos_*.deb "$BASEDIR/siseos.deb"
-          echo "SISEOS_DEB_PATH=$BASEDIR/siseos.deb" >> $GITHUB_ENV
-
-      - name: "[C] Inject custom tweaks into bootstrap (DESHABILITADO Fase 1)"
-        if: false   # activar en el mismo PR que el step C-pre
-        run: |
-          set -x
-          bash patches/30_bootstrap_inject_tweaks.sh
-
-      - name: Build fr33d0m (gmake NIGHTLY=1)
-        run: |
-          set -x
-          export BASEDIR="$(pwd)"
-          export THEOS="${BASEDIR}/theos"
-          cd upstream
-          gmake -j$(sysctl -n hw.logicalcpu) NIGHTLY=1
-
-      - name: Rename Dopamine.ipa → fr33d0m.ipa
-        run: |
-          set -x
-          cd upstream/Application
-          if [ -f Dopamine.ipa ]; then
-            cp Dopamine.ipa "../../fr33d0m-${{ env.shorthash }}.ipa"
-            echo "artifact_name=fr33d0m-${{ env.shorthash }}.ipa" >> $GITHUB_ENV
-          elif [ -f Dopamine.tipa ]; then
-            cp Dopamine.tipa "../../fr33d0m-${{ env.shorthash }}.tipa"
-            echo "artifact_name=fr33d0m-${{ env.shorthash }}.tipa" >> $GITHUB_ENV
-          else
-            echo "::error ::No se encontró Dopamine.ipa ni Dopamine.tipa tras build"
-            ls -la
-            exit 1
-          fi
+          cp Dopamine.ipa "fr33d0m-${{ env.shorthash }}.ipa"
+          ls -la fr33d0m-*.ipa
 
       - name: Upload artifact
         if: success()
@@ -170,13 +83,10 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload build logs on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-logs-${{ env.shorthash }}
-          path: |
-            upstream/**/*.log
-            upstream/**/build/**/*.txt
-          retention-days: 7
-          if-no-files-found: ignore
+      - name: Resumen al final
+        if: always()
+        run: |
+          echo "### fr33d0m build $shorthash" >> $GITHUB_STEP_SUMMARY
+          echo "- ctime: $ctime" >> $GITHUB_STEP_SUMMARY
+          echo "- fuente Dopamine: $dopamine_url" >> $GITHUB_STEP_SUMMARY
+          echo "- iteración: 1 (MVP Linux, sin patches aún)" >> $GITHUB_STEP_SUMMARY
