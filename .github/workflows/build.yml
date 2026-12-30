@@ -12,12 +12,24 @@ name: "fr33d0m: build .ipa"
 # son todo manipulación de archivos dentro del .ipa — perfectamente factible
 # en Linux. Build en 1-3 min, no 60-120 min.
 #
-# ITERACIÓN 2 (actual): enable iDownload daemon editando el plist dentro
+# ITERACIÓN 2: enable iDownload daemon editando el plist dentro
 # del bootstrap tar.zst. El plist por default tiene <Disabled>true</Disabled>
 # (ver com.opa334.Dopamine.idownloadd.plist). Al flipear a false, iDownload
 # arranca automáticamente al jailbreakear — no requiere toggle manual en la
 # app Dopamine. Esto habilita que puedas acceder al iPad via localhost:1337
 # con iproxy desde el primer boot post-jailbreak.
+#
+# ITERACIÓN 3 (actual): inyectar OpenSSH (meta + server + client + sftp-server)
+# al bootstrap para que quede pre-instalado sin necesidad de Sileo/Zebra (que
+# en el Dopamine stock del user están rotos: abren pero no bajan paquetes).
+# Estrategia: en vez de copiar sólo los archivos del rootfs del .deb (lo que
+# saltaría los postinst que generan host keys SSH, setean perms, etc.),
+# dejamos los 4 .deb en /var/jb/var/cache/apt/archives/ y ponemos un
+# LaunchDaemon one-shot que al primer boot post-jailbreak corre
+#    dpkg -i /var/jb/var/cache/apt/archives/openssh*.deb
+# y luego se auto-elimina (plist + script). Postinst corre normalmente,
+# OpenSSH queda bien instalado, y en boots siguientes sshd arranca por
+# su propio LaunchDaemon ya registrado.
 
 on:
   push:
@@ -69,7 +81,24 @@ jobs:
           echo "sha256: $(sha256sum Dopamine.ipa)"
           echo "dopamine_url=${DOWNLOAD_URL}" >> $GITHUB_ENV
 
-      - name: "[2] Enable iDownload daemon en el bootstrap"
+      - name: "[3-pre] Bajar .deb de OpenSSH desde Procursus"
+        run: |
+          set -x
+          mkdir -p openssh_debs
+          cd openssh_debs
+          # Procursus pool rootless 2000 (iOS 15+ rootless). Mismas URLs que
+          # patches/30_bootstrap_inject_tweaks.sh. Si Procursus cambia versión,
+          # actualizar aquí (o pasar a scraping del Packages.gz, pero YAGNI).
+          BASE=https://apt.procurs.us/pool/main/iphoneos-arm64-rootless/2000/openssh
+          curl -fsSL "$BASE/openssh_9.7p1-1_iphoneos-arm64.deb"             -o openssh.deb
+          curl -fsSL "$BASE/openssh-server_9.7p1-1_iphoneos-arm64.deb"      -o openssh-server.deb
+          curl -fsSL "$BASE/openssh-client_9.7p1-1_iphoneos-arm64.deb"      -o openssh-client.deb
+          curl -fsSL "$BASE/openssh-sftp-server_9.7p1-1_iphoneos-arm64.deb" -o openssh-sftp.deb
+          ls -la
+          echo "sha256 debs:"
+          sha256sum *.deb
+
+      - name: "[2+3] Modificar bootstrap: enable iDownload + inject OpenSSH"
         run: |
           set -x
           # 1) Descomprimir el .ipa (es un zip)
@@ -144,6 +173,78 @@ jobs:
               mv "${PLIST}.bin" "$PLIST"
             fi
 
+            # ─── ITERACIÓN 3: inyectar OpenSSH .deb + firstboot LaunchDaemon ───
+            # Dropear los 4 .deb en /var/jb/var/cache/apt/archives/ (APT cache
+            # path estándar). Luego un LaunchDaemon one-shot los instala en
+            # primer boot.
+            APT_CACHE="$extract_dir/var/jb/var/cache/apt/archives"
+            mkdir -p "$APT_CACHE"
+            cp "$GITHUB_WORKSPACE/openssh_debs/"*.deb "$APT_CACHE/"
+            echo "OpenSSH debs inyectados en $APT_CACHE:"
+            ls -la "$APT_CACHE/"
+
+            # Firstboot script
+            FB_BIN_DIR="$extract_dir/var/jb/usr/libexec/fr33d0m"
+            mkdir -p "$FB_BIN_DIR"
+            cat > "$FB_BIN_DIR/firstboot.sh" <<'SHEOF'
+          #!/bin/sh
+          # fr33d0m firstboot: instala OpenSSH via dpkg y se auto-elimina.
+          LOG=/var/jb/var/log/fr33d0m-firstboot.log
+          mkdir -p /var/jb/var/log
+          exec >> "$LOG" 2>&1
+          echo "========================================"
+          echo "[fr33d0m] firstboot $(date)"
+
+          DEBS_DIR=/var/jb/var/cache/apt/archives
+          # Orden: client antes que server (dependencia), meta al final.
+          for pkg in openssh-client openssh-sftp openssh-server openssh; do
+              DEB=$(ls "$DEBS_DIR"/${pkg}*.deb 2>/dev/null | head -1)
+              if [ -n "$DEB" ]; then
+                  echo "[fr33d0m] dpkg -i $DEB"
+                  /var/jb/usr/bin/dpkg -i "$DEB" || echo "[fr33d0m] FAIL $DEB"
+              else
+                  echo "[fr33d0m] (skip) no deb para $pkg"
+              fi
+          done
+
+          # Auto-remove: borra el LaunchDaemon plist y este script para no
+          # re-correr en boots posteriores.
+          echo "[fr33d0m] self-removing"
+          rm -f /var/jb/Library/LaunchDaemons/com.fr33d0m.firstboot.plist
+          rm -f /var/jb/usr/libexec/fr33d0m/firstboot.sh
+          rmdir /var/jb/usr/libexec/fr33d0m 2>/dev/null || true
+          echo "[fr33d0m] firstboot done"
+          SHEOF
+            chmod +x "$FB_BIN_DIR/firstboot.sh"
+
+            # LaunchDaemon plist (XML, Dopamine lo carga al jailbreakear)
+            FB_LD_DIR="$extract_dir/var/jb/Library/LaunchDaemons"
+            mkdir -p "$FB_LD_DIR"
+            cat > "$FB_LD_DIR/com.fr33d0m.firstboot.plist" <<'PLEOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>Label</key>
+              <string>com.fr33d0m.firstboot</string>
+              <key>ProgramArguments</key>
+              <array>
+                  <string>/var/jb/usr/libexec/fr33d0m/firstboot.sh</string>
+              </array>
+              <key>RunAtLoad</key>
+              <true/>
+              <key>KeepAlive</key>
+              <false/>
+              <key>StandardOutPath</key>
+              <string>/var/jb/var/log/fr33d0m-firstboot.out</string>
+              <key>StandardErrorPath</key>
+              <string>/var/jb/var/log/fr33d0m-firstboot.err</string>
+          </dict>
+          </plist>
+          PLEOF
+            echo "Firstboot artifacts creados:"
+            ls -la "$FB_BIN_DIR/" "$FB_LD_DIR/com.fr33d0m.firstboot.plist"
+
             # 6) Re-empaquetar tar preservando permisos
             (cd "$extract_dir" && tar -cf "$GITHUB_WORKSPACE/$tar_file" .)
 
@@ -181,4 +282,4 @@ jobs:
           echo "### fr33d0m build $shorthash" >> $GITHUB_STEP_SUMMARY
           echo "- ctime: $ctime" >> $GITHUB_STEP_SUMMARY
           echo "- fuente Dopamine: $dopamine_url" >> $GITHUB_STEP_SUMMARY
-          echo "- iteración: 2 (enable iDownload daemon en bootstrap)" >> $GITHUB_STEP_SUMMARY
+          echo "- iteración: 3 (iDownload + OpenSSH preinstall via firstboot daemon)" >> $GITHUB_STEP_SUMMARY
