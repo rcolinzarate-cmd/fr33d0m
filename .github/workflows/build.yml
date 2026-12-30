@@ -255,10 +255,87 @@ jobs:
             echo "=== $bz actualizado ==="
           done
 
-      - name: "[2] Re-empaquetar .ipa modificado"
+      - name: "[4] Rebrand Info.plist (Dopamine → fr33d0m)"
         run: |
           set -x
-          # Re-zippear el ipa_work/ (con bootstraps modificados) a
+          # El .ipa tiene Payload/Dopamine.app/Info.plist. Normalmente viene
+          # en formato binario — detectar y convertir si hace falta.
+          APP_DIR=$(find ipa_work/Payload -maxdepth 1 -name '*.app' -type d | head -1)
+          echo "App bundle: $APP_DIR"
+          INFO="$APP_DIR/Info.plist"
+          if [ ! -f "$INFO" ]; then
+            echo "::error ::No se halló Info.plist en $APP_DIR"
+            exit 1
+          fi
+
+          # Si es binario, convertir a XML
+          if file "$INFO" | grep -q "Apple binary property list"; then
+            echo "Info.plist es binario — convirtiendo a XML"
+            plistutil -i "$INFO" -o "${INFO}.xml" -f xml
+            mv "${INFO}.xml" "$INFO"
+            INFO_WAS_BINARY=1
+          else
+            INFO_WAS_BINARY=0
+          fi
+
+          echo "--- Info.plist ANTES ---"
+          grep -A1 -E 'CFBundleName|CFBundleDisplayName|CFBundleIdentifier' "$INFO" || true
+
+          # Flip tres keys: Name, DisplayName, Identifier.
+          # CFBundleExecutable NO se toca: el binario sigue llamándose
+          # "Dopamine" en el filesystem, cambiarlo requeriría renombrar el
+          # archivo también. Con que el label visible y el bundle ID cambien,
+          # iOS trata esto como app distinta.
+          python3 - "$INFO" <<'PYEOF'
+          import re, sys
+          path = sys.argv[1]
+          with open(path, 'r', encoding='utf-8') as f:
+              txt = f.read()
+          orig = txt
+          # CFBundleName
+          txt = re.sub(
+              r'(<key>CFBundleName</key>\s*<string>)[^<]*(</string>)',
+              r'\1fr33d0m\2', txt
+          )
+          # CFBundleDisplayName (puede no existir — añadirlo si falta)
+          if '<key>CFBundleDisplayName</key>' in txt:
+              txt = re.sub(
+                  r'(<key>CFBundleDisplayName</key>\s*<string>)[^<]*(</string>)',
+                  r'\1fr33d0m\2', txt
+              )
+          else:
+              # Insertar justo después de CFBundleName
+              txt = re.sub(
+                  r'(<key>CFBundleName</key>\s*<string>[^<]*</string>)',
+                  r'\1\n\t<key>CFBundleDisplayName</key>\n\t<string>fr33d0m</string>',
+                  txt
+              )
+          # CFBundleIdentifier
+          txt = re.sub(
+              r'(<key>CFBundleIdentifier</key>\s*<string>)[^<]*(</string>)',
+              r'\1com.rcoli.fr33d0m\2', txt
+          )
+          if txt == orig:
+              print("[WARN] Info.plist no cambió — regex no matcheó")
+              sys.exit(1)
+          with open(path, 'w', encoding='utf-8') as f:
+              f.write(txt)
+          print("[OK] Info.plist rebranded")
+          PYEOF
+
+          echo "--- Info.plist DESPUÉS ---"
+          grep -A1 -E 'CFBundleName|CFBundleDisplayName|CFBundleIdentifier' "$INFO" || true
+
+          # Volver a binario si lo era
+          if [ "$INFO_WAS_BINARY" = "1" ]; then
+            plistutil -i "$INFO" -o "${INFO}.bin" -f binary
+            mv "${INFO}.bin" "$INFO"
+          fi
+
+      - name: "[5] Re-empaquetar .ipa modificado"
+        run: |
+          set -x
+          # Re-zippear el ipa_work/ (con bootstraps modificados + rebrand) a
           # fr33d0m-<hash>.ipa. -X para no incluir extra attrs OS-specific
           # (importante para que el .ipa no quede "contaminado").
           cd ipa_work
@@ -282,4 +359,4 @@ jobs:
           echo "### fr33d0m build $shorthash" >> $GITHUB_STEP_SUMMARY
           echo "- ctime: $ctime" >> $GITHUB_STEP_SUMMARY
           echo "- fuente Dopamine: $dopamine_url" >> $GITHUB_STEP_SUMMARY
-          echo "- iteración: 3 (iDownload + OpenSSH preinstall via firstboot daemon)" >> $GITHUB_STEP_SUMMARY
+          echo "- iteración: 4 (rebrand Info.plist: Dopamine → fr33d0m, bundle ID com.rcoli.fr33d0m)" >> $GITHUB_STEP_SUMMARY
